@@ -216,7 +216,7 @@ test "a GPU scales pictures down and codes them as Constrained Baseline" {
     }
     const asked = OpenEncoder(path, Shape {
         Width = 640
-        Height = 360
+        Height = 480
         SourceWidth = 1280
         SourceHeight = 720
         Bitrate = 2000000
@@ -260,4 +260,42 @@ test "a GPU scales pictures down and codes them as Constrained Baseline" {
         panic("out of memory")
     }
     saveTo("VAAPI_BASELINE_STREAM", whole)
+}
+
+test "a picture of other proportions is centred between black bars" {
+    const wide = fitted(Shape {
+        Width = 640
+        Height = 480
+        SourceWidth = 1920
+        SourceHeight = 1080
+        Bitrate = 1000000
+        Rate = 30
+        Period = 30
+        Baseline = false
+    })
+    expect(wide.Left == 0 && wide.Top == 60)
+    expect(wide.Width == 640 && wide.Height == 360)
+    const tall = fitted(Shape {
+        Width = 1280
+        Height = 720
+        SourceWidth = 1024
+        SourceHeight = 768
+        Bitrate = 1000000
+        Rate = 30
+        Period = 30
+        Baseline = false
+    })
+    expect(tall.Left == 160 && tall.Top == 0)
+    expect(tall.Width == 960 && tall.Height == 720)
+    const same = fitted(Shape {
+        Width = 1280
+        Height = 720
+        SourceWidth = 1920
+        SourceHeight = 1080
+        Bitrate = 1000000
+        Rate = 30
+        Period = 30
+        Baseline = false
+    })
+    expect(same.Left == 0 && same.Width == 1280 && same.Height == 720)
 }

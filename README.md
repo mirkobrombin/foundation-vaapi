@@ -7,7 +7,8 @@ pixels, blue first, and gives back one Annex B access unit per picture.
   of the given size, bit rate, frame rate and IDR period. It fails with `NoEncoder()` when the GPU
   has no H.264 encoder and with `TooLarge()` for a size H.264 does not allow.
 - `OpenEncoder` takes a `Shape` instead: the coded size, the size of the pictures `Encode` is
-  handed, which the GPU scales from, and `Baseline` for a Constrained Baseline stream.
+  handed, which the GPU scales from, and `Baseline` for a Constrained Baseline stream. A picture
+  of other proportions keeps them and is centred between black bars, where `fitted` places it.
 - `Encode` uploads one picture, converts it to NV12 on the GPU and returns its coded access unit.
   Every IDR picture is preceded by its sequence and picture parameter sets, so a viewer can join at
   any IDR. `Restart` makes the next picture an IDR.
@@ -20,7 +21,7 @@ pixels, blue first, and gives back one Annex B access unit per picture.
 ## Use
 
 ```
-dependency vaapi ^0.2.0 registry foundation
+dependency vaapi ^0.2.1 registry foundation
 ```
 
 ```foundation

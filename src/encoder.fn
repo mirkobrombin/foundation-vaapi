@@ -382,9 +382,19 @@ struct Encoder {
 
     fn convert(&self) Result<void, String> {
         var steps = newBlock(224)
+        var region = newBlock(8)
         steps.Put32(0, self.pixels)
         steps.Put32(16, colorSRGB())
         steps.Put32(36, colorBT709())
+        const fitted = fitted(self.shapeOf())
+        if fitted.Width != self.width || fitted.Height != self.height {
+            region.Put16(0, low16(fitted.Left))
+            region.Put16(2, low16(fitted.Top))
+            region.Put16(4, low16(fitted.Width))
+            region.Put16(6, low16(fitted.Height))
+            steps.PutAddress(24, region)
+            steps.Put32(32, 4278190080)
+        }
         steps.Put8(133, 2)
         steps.Put8(141, 1)
         steps.Put8(142, 1)
@@ -418,6 +428,19 @@ struct Encoder {
             if synced != 0 return .Err("VA process: " + reasonOf(synced))
         }
         .Ok
+    }
+
+    fn shapeOf(self) Shape {
+        Shape {
+            Width = self.width
+            Height = self.height
+            SourceWidth = self.sourceWidth
+            SourceHeight = self.sourceHeight
+            Bitrate = self.bitrate
+            Rate = self.rate
+            Period = self.period
+            Baseline = self.baseline
+        }
     }
 
     fn buffer(&self, kind i32, $data own block) Result<u32, String> {
@@ -764,6 +787,54 @@ fn OpenEncoder(node String, shape Shape) Result<own Encoder, String> {
             .Err(reason)
         }
     }
+}
+
+// Where a scaled picture lands in the coded one.
+struct Placement {
+    // The left edge, in pixels.
+    Left u64
+    // The top edge, in pixels.
+    Top u64
+    // The width, in pixels.
+    Width u64
+    // The height, in pixels.
+    Height u64
+}
+
+// Places the pictures of a shape in its coded size as large as they fit
+// without changing their proportions, centred, with black bars on the
+// sides that are left over.
+fn fitted(shape Shape) Placement {
+    const across = shape.SourceWidth * shape.Height
+    const down = shape.SourceHeight * shape.Width
+    if across == down || shape.SourceWidth == 0 || shape.SourceHeight == 0 {
+        return Placement {
+            Left = 0
+            Top = 0
+            Width = shape.Width
+            Height = shape.Height
+        }
+    }
+    if across > down {
+        const high = even(shape.Width * shape.SourceHeight / shape.SourceWidth)
+        return Placement {
+            Left = 0
+            Top = even((shape.Height - high) / 2)
+            Width = shape.Width
+            Height = high
+        }
+    }
+    const wide = even(shape.Height * shape.SourceWidth / shape.SourceHeight)
+    Placement {
+        Left = even((shape.Width - wide) / 2)
+        Top = 0
+        Width = wide
+        Height = shape.Height
+    }
+}
+
+fn even(value u64) u64 {
+    value - value % 2
 }
 
 fn allowed(width u64, height u64) bool {

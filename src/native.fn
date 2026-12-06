@@ -135,6 +135,18 @@ struct block {
         }
     }
 
+    // Writes the address of another block, for a structure that points
+    // to it; the other block must outlive every use of this one.
+    fn PutAddress(&self, at u64, target block) void {
+        if at + 8 > self.size || at % 8 != 0 {
+            panic("write outside the block")
+        }
+        // SAFETY: `at` is aligned and checked against the allocation.
+        unsafe {
+            *pointerCast<**u8>(self.address + usize.From(at)) = target.address
+        }
+    }
+
     fn PutSigned32(&self, at u64, value i32) void {
         var wide = i64.From(value)
         if wide < 0 {
