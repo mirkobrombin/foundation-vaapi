@@ -38,7 +38,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: mirkobrombin/foundation-build
-          ref: 0fd6359029b003fbd5eed9bca313c0f1a416a6f6
+          ref: ee67004c81394a2da46616a199ea145635c2deac
           path: foundation-build
           persist-credentials: false
 
