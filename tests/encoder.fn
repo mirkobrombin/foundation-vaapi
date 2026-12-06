@@ -61,6 +61,38 @@ fn unitTypes(data bytes.Bytes) u64 {
     types
 }
 
+// Tells whether the sequence parameter set of an access unit names
+// Constrained Baseline: profile 66 with the first two constraint flags.
+fn baselineSequence(data bytes.Bytes) bool {
+    const size = lengthOf(data)
+    var at u64 = 0
+    while at + 5 < size {
+        const a = data.At(at) else {
+            break
+        }
+        const b = data.At(at + 1) else {
+            break
+        }
+        const c = data.At(at + 2) else {
+            break
+        }
+        const head = data.At(at + 3) else {
+            break
+        }
+        if a == 0 && b == 0 && c == 1 && (head & 31) == 7 {
+            const profile = data.At(at + 4) else {
+                break
+            }
+            const flags = data.At(at + 5) else {
+                break
+            }
+            return profile == 66 && flags == 192
+        }
+        at += 1
+    }
+    false
+}
+
 fn has(types u64, wanted u64) bool {
     (types & (1 << wanted)) != 0
 }
@@ -84,7 +116,11 @@ fn node() Option<String> {
 }
 
 fn saveStream(data bytes.Bytes) void {
-    const target = env.Get("VAAPI_STREAM") else {
+    saveTo("VAAPI_STREAM", data)
+}
+
+fn saveTo(variable String, data bytes.Bytes) void {
+    const target = env.Get(variable) else {
         return
     }
     const path = match target {
@@ -158,4 +194,70 @@ test "an empty picture size is refused" {
         Ok(found): panic("opened")
         Err(reason): expect(reason == TooLarge())
     }
+}
+
+test "the level is the lowest whose limits hold the stream" {
+    expect(levelFor(1280, 720, 30, 4000000) == 31)
+    expect(levelFor(1280, 720, 60, 4000000) == 32)
+    expect(levelFor(1920, 1080, 30, 8000000) == 40)
+    expect(levelFor(1920, 1080, 30, 30000000) == 41)
+    expect(levelFor(1920, 1080, 60, 8000000) == 42)
+    expect(levelFor(3840, 2160, 30, 33000000) == 51)
+    expect(levelFor(640, 480, 30, 1000000) == 30)
+    expect(levelFor(8192, 8192, 60, 1000000) == 0)
+}
+
+test "a GPU scales pictures down and codes them as Constrained Baseline" {
+    const path = match node() {
+        Some(found): found
+        None: {
+            return
+        }
+    }
+    const asked = OpenEncoder(path, Shape {
+        Width = 640
+        Height = 360
+        SourceWidth = 1280
+        SourceHeight = 720
+        Bitrate = 2000000
+        Rate = 30
+        Period = 30
+        Baseline = true
+    })
+    const opened = asked else reason {
+        if reason == NoEncoder() return
+        panic(reason)
+    }
+    var encoder = opened
+    expect(encoder.Level() == 30)
+    const made = bytes.NewBuilder(1048576) else {
+        panic("out of memory")
+    }
+    var stream = made
+    var frame u64 = 0
+    while frame < 10 {
+        const shown = picture(1280, 720, frame * 9)
+        const coded = encoder.Encode(shown, 1280 * 4) else reason {
+            panic(reason)
+        }
+        if frame == 0 {
+            expect(has(unitTypes(coded), 5))
+            expect(baselineSequence(coded))
+        }
+        var at u64 = 0
+        while at < lengthOf(coded) {
+            const value = coded.At(at) else {
+                break
+            }
+            // The builder grows as needed.
+            discard stream.WriteByte(value)
+            at += 1
+        }
+        frame += 1
+    }
+    encoder.Close()
+    const whole = stream.Finish() else {
+        panic("out of memory")
+    }
+    saveTo("VAAPI_BASELINE_STREAM", whole)
 }

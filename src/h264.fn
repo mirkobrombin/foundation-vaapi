@@ -125,6 +125,7 @@ fn wrapped(header u64, $writer own bitWriter) own bytes.Bytes {
 // The values a sequence parameter set carries; they match the parameter
 // buffers the encoder hands the driver.
 struct sequenceShape {
+    baseline bool
     level u64
     widthBlocks u64
     heightBlocks u64
@@ -133,14 +134,19 @@ struct sequenceShape {
     rate u64
 }
 
-// Writes the sequence parameter set of a Main profile stream with
-// one reference frame, frame numbers of 8 bits, picture order type 2,
-// BT.709 colours in the reduced range, and timing that tells a decoder to
-// show every picture as soon as it is decoded.
+// Writes the sequence parameter set of a Main or Constrained Baseline
+// profile stream with one reference frame, frame numbers of 8 bits,
+// picture order type 2, BT.709 colours in the reduced range, and timing
+// that tells a decoder to show every picture as soon as it is decoded.
 fn sequenceUnit(shape sequenceShape) own bytes.Bytes {
     var bits = newBitWriter()
-    bits.Bits(77, 8)
-    bits.Bits(64, 8)
+    if shape.baseline {
+        bits.Bits(66, 8)
+        bits.Bits(192, 8)
+    } else {
+        bits.Bits(77, 8)
+        bits.Bits(64, 8)
+    }
     bits.Bits(shape.level, 8)
     bits.Unsigned(0)
     bits.Unsigned(4)
@@ -188,14 +194,15 @@ fn sequenceUnit(shape sequenceShape) own bytes.Bytes {
     wrapped(103, $bits)
 }
 
-// Writes the picture parameter set that goes with `sequenceUnit`: CABAC,
-// one default reference, an initial quantizer of 26 and the deblocking
-// controls in every slice header, which the driver always writes.
-fn pictureUnit() own bytes.Bytes {
+// Writes the picture parameter set that goes with `sequenceUnit`: CABAC
+// for Main, CAVLC for Constrained Baseline, one default reference, an
+// initial quantizer of 26 and the deblocking controls in every slice
+// header, which the driver always writes.
+fn pictureUnit(baseline bool) own bytes.Bytes {
     var bits = newBitWriter()
     bits.Unsigned(0)
     bits.Unsigned(0)
-    bits.Flag(true)
+    bits.Flag(!baseline)
     bits.Flag(false)
     bits.Unsigned(0)
     bits.Unsigned(0)

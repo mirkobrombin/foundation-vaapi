@@ -28,6 +28,10 @@ fn profileMain() i32 {
     6
 }
 
+fn profileBaseline() i32 {
+    13
+}
+
 fn entrySlice() i32 {
     6
 }
@@ -143,6 +147,10 @@ struct Encoder {
     coded u32
     width u64
     height u64
+    sourceWidth u64
+    sourceHeight u64
+    baseline bool
+    level u64
     period u64
     frame u64
     idr u32
@@ -157,6 +165,12 @@ struct Encoder {
     // Returns the fourcc of what `Encode` gives back.
     fn Format(self) u64 {
         H264()
+    }
+
+    // Returns the H.264 level the stream keeps to, ten times its number,
+    // as the sequence parameter set writes it.
+    fn Level(self) u64 {
+        self.level
     }
 
     // Asks for an IDR picture next, as when a new viewer joins.
@@ -200,7 +214,9 @@ struct Encoder {
         }
         var out = coded
         if self.frame == 0 {
-            out = joined(joined(sequenceUnit(self.shape()), pictureUnit()), out)
+            const sequence = sequenceUnit(self.shape())
+            const head = joined(sequence, pictureUnit(self.baseline))
+            out = joined(head, out)
         }
         const kept = self.reference
         self.reference = self.reconstructed
@@ -285,7 +301,8 @@ struct Encoder {
     }
 
     fn upload(&self, pixels bytes.Bytes, stride u64) Result<void, String> {
-        if lengthOf(pixels) < stride * (self.height - 1) + self.width * 4 {
+        const rows = self.sourceHeight - 1
+        if lengthOf(pixels) < stride * rows + self.sourceWidth * 4 {
             return .Err("the picture is smaller than its size")
         }
         var image = newBlock(120)
@@ -320,7 +337,7 @@ struct Encoder {
         pitch u64,
         at u64
     ) Result<void, String> {
-        const row = self.width * 4
+        const row = self.sourceWidth * 4
         if pitch < row return .Err("the surface rows are too short")
         // SAFETY: each copy stays inside `height` rows of `pitch` bytes.
         unsafe {
@@ -329,7 +346,7 @@ struct Encoder {
             if opened != 0 return .Err("VA map: " + reasonOf(opened))
             const base = pointerCast<*u8>(mapped) + usize.From(at)
             var copied = true
-            const whole = pitch * (self.height - 1) + row
+            const whole = pitch * (self.sourceHeight - 1) + row
             if pitch == stride {
                 match pixels.CopyToRaw(base, whole) {
                     Ok: {}
@@ -339,7 +356,7 @@ struct Encoder {
                 }
             } else {
                 var y u64 = 0
-                while y < self.height && copied {
+                while y < self.sourceHeight && copied {
                     const target = base + usize.From(y * pitch)
                     match pixels.Slice(y * stride, y * stride + row) {
                         Ok(line): {
@@ -437,12 +454,9 @@ struct Encoder {
     }
 
     fn shape(self) sequenceShape {
-        var level u64 = 41
-        if self.widthBlocks() * self.heightBlocks() > 8192 {
-            level = 51
-        }
         sequenceShape {
-            level = level
+            baseline = self.baseline
+            level = self.level
             widthBlocks = self.widthBlocks()
             heightBlocks = self.heightBlocks()
             cropRight = (self.widthBlocks() * 16 - self.width) / 2
@@ -461,12 +475,7 @@ struct Encoder {
 
     fn sequence(self) own block {
         var data = newBlock(1132)
-        const blocks = self.widthBlocks() * self.heightBlocks()
-        var level u8 = 41
-        if blocks > 8192 {
-            level = 51
-        }
-        data.Put8(1, level)
+        data.Put8(1, low8(self.level))
         data.Put32(4, low32(self.period))
         data.Put32(8, low32(self.period))
         data.Put32(12, 1)
@@ -505,7 +514,10 @@ struct Encoder {
         data.Put32(612, self.coded)
         data.Put16(620, low16(frameNumber))
         data.Put8(622, 26)
-        var fields u32 = (1 << 1) | (1 << 3) | (1 << 9)
+        var fields u32 = (1 << 1) | (1 << 9)
+        if !self.baseline {
+            fields = fields | (1 << 3)
+        }
         if self.frame == 0 {
             fields = fields | 1
         }
@@ -675,10 +687,46 @@ fn NewEncoder(
     rate u32,
     period u64
 ) Result<own Encoder, String> {
-    if width == 0 || height == 0 return .Err(TooLarge())
-    if width > 8192 || height > 8192 return .Err(TooLarge())
-    const blocks = ((width + 15) / 16) * ((height + 15) / 16)
-    if blocks > 36864 return .Err(TooLarge())
+    OpenEncoder(node, Shape {
+        Width = width
+        Height = height
+        SourceWidth = width
+        SourceHeight = height
+        Bitrate = bitrate
+        Rate = rate
+        Period = period
+        Baseline = false
+    })
+}
+
+// What an encoder is opened for.
+struct Shape {
+    // The width of the coded pictures.
+    Width u64
+    // The height of the coded pictures.
+    Height u64
+    // The width of the pictures `Encode` takes; the GPU scales them to
+    // `Width`.
+    SourceWidth u64
+    // The height of the pictures `Encode` takes; the GPU scales them to
+    // `Height`.
+    SourceHeight u64
+    // The bits per second.
+    Bitrate u32
+    // The frames per second.
+    Rate u32
+    // The frames from one IDR picture to the next.
+    Period u64
+    // Constrained Baseline coded with CAVLC, in place of Main with CABAC.
+    Baseline bool
+}
+
+// Opens an H.264 encoder on the GPU behind a render node for a shape.
+fn OpenEncoder(node String, shape Shape) Result<own Encoder, String> {
+    if !allowed(shape.Width, shape.Height) return .Err(TooLarge())
+    if !allowed(shape.SourceWidth, shape.SourceHeight) return .Err(TooLarge())
+    const level = levelFor(shape.Width, shape.Height, shape.Rate, shape.Bitrate)
+    if level == 0 return .Err(TooLarge())
     const opened = linux.Open(node, .ReadWrite) else error {
         return .Err("open " + node + ": " + linux.Describe(error))
     }
@@ -692,13 +740,17 @@ fn NewEncoder(
         reconstructed = invalidID()
         reference = invalidID()
         coded = invalidID()
-        width = width
-        height = height
-        period = clampedPeriod(period)
+        width = shape.Width
+        height = shape.Height
+        sourceWidth = shape.SourceWidth
+        sourceHeight = shape.SourceHeight
+        baseline = shape.Baseline
+        level = level
+        period = clampedPeriod(shape.Period)
         frame = 0
         idr = 0
-        bitrate = bitrate
-        rate = rate
+        bitrate = shape.Bitrate
+        rate = shape.Rate
         constant = false
         processConfig = invalidID()
         processContext = invalidID()
@@ -712,6 +764,70 @@ fn NewEncoder(
             .Err(reason)
         }
     }
+}
+
+fn allowed(width u64, height u64) bool {
+    if width == 0 || height == 0 return false
+    if width > 8192 || height > 8192 return false
+    ((width + 15) / 16) * ((height + 15) / 16) <= 36864
+}
+
+// The limits of one H.264 level: macroblocks a second, macroblocks a
+// picture and thousands of bits a second.
+struct levelLimit {
+    level u64
+    speed u64
+    blocks u64
+    kilobits u64
+}
+
+fn limitAt(index u64) levelLimit {
+    if index < 5 return lowerLimit(index)
+    higherLimit(index)
+}
+
+fn lowerLimit(index u64) levelLimit {
+    if index == 0 return limitOf(30, 40500, 1620, 10000)
+    if index == 1 return limitOf(31, 108000, 3600, 14000)
+    if index == 2 return limitOf(32, 216000, 5120, 20000)
+    if index == 3 return limitOf(40, 245760, 8192, 20000)
+    limitOf(41, 245760, 8192, 50000)
+}
+
+fn higherLimit(index u64) levelLimit {
+    if index == 5 return limitOf(42, 522240, 8704, 50000)
+    if index == 6 return limitOf(50, 589824, 22080, 135000)
+    if index == 7 return limitOf(51, 983040, 36864, 240000)
+    limitOf(52, 2073600, 36864, 240000)
+}
+
+fn limitOf(
+    level u64,
+    speed u64,
+    blocks u64,
+    kilobits u64
+) levelLimit {
+    levelLimit {
+        level = level
+        speed = speed
+        blocks = blocks
+        kilobits = kilobits
+    }
+}
+
+// Returns the lowest level, from 3 up, whose limits hold pictures of this
+// size at this rate and bit rate; 0 when none does.
+fn levelFor(width u64, height u64, rate u32, bitrate u32) u64 {
+    const blocks = ((width + 15) / 16) * ((height + 15) / 16)
+    const speed = blocks * u64.From(rate)
+    var index u64 = 0
+    while index < 9 {
+        const limit = limitAt(index)
+        index += 1
+        const fits = blocks <= limit.blocks && speed <= limit.speed
+        if fits && u64.From(bitrate) <= limit.kilobits * 1000 return limit.level
+    }
+    0
 }
 
 fn clampedPeriod(period u64) u64 {
@@ -758,7 +874,7 @@ methods Encoder {
         // SAFETY: the block holds the two attributes libva reads and writes.
         unsafe {
             const listed = pointerCast<*u32>(attributes.Address())
-            const main = profileMain()
+            const main = self.profile()
             const asked = vaAttributes(self.display, main, entry, listed, 2)
             if asked != 0 return .Err("VA attributes: " + reasonOf(asked))
             const formats = attributes.Get32(4)
@@ -845,8 +961,8 @@ methods Encoder {
     }
 
     fn processing(&self) Result<void, String> {
-        const w = low32(self.width)
-        const h = low32(self.height)
+        const w = low32(self.sourceWidth)
+        const h = low32(self.sourceHeight)
         const wi = signed32(self.width)
         const hi = signed32(self.height)
         var wanted = newBlock(24)
@@ -897,6 +1013,11 @@ methods Encoder {
         .Ok
     }
 
+    fn profile(self) i32 {
+        if self.baseline return profileBaseline()
+        profileMain()
+    }
+
     fn entrypoint(&self) Result<i32, String> {
         // SAFETY: the list is sized by vaMaxNumEntrypoints.
         unsafe {
@@ -909,7 +1030,7 @@ methods Encoder {
             var count i32 = 0
             const asked = vaEntrypoints(
                 self.display,
-                profileMain(),
+                self.profile(),
                 pointerCast<*i32>(list.Address()),
                 addressOf(count)
             )
@@ -942,6 +1063,13 @@ fn low32(value u64) u32 {
         panic("value does not fit 32 bits")
     }
     narrowed
+}
+
+fn low8(value u64) u8 {
+    const fits = u8.From(value & 255) else {
+        return 0
+    }
+    fits
 }
 
 fn low16(value u64) u16 {
