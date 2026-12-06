@@ -16,7 +16,7 @@ pixels, blue first, and gives back one Annex B access unit per picture.
 ## Use
 
 ```
-dependency vaapi ^0.1.0 registry foundation
+dependency vaapi ^0.1.1 registry foundation
 ```
 
 ```foundation
