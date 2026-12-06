@@ -1,0 +1,161 @@
+package vaapi
+
+import linux
+import std.bytes
+import std.env
+import std.fs
+
+fn picture(w u64, h u64, shift u64) own bytes.Bytes {
+    const made = bytes.NewBuilder(w * h * 4) else {
+        panic("out of memory")
+    }
+    var out = made
+    var y u64 = 0
+    while y < h {
+        var x u64 = 0
+        while x < w {
+            // The builder was made for every pixel.
+            discard out.WriteByte(((x + shift) * 255 / w) & 255)
+            // See above.
+            discard out.WriteByte((y * 255 / h) & 255)
+            // See above.
+            discard out.WriteByte(((x + y + shift) * 2) & 255)
+            // See above.
+            discard out.WriteByte(255)
+            x += 1
+        }
+        y += 1
+    }
+    const finished = out.Finish() else {
+        panic("out of memory")
+    }
+    finished
+}
+
+// Returns a mask with bit N set for every NAL unit of type N in an
+// Annex B access unit.
+fn unitTypes(data bytes.Bytes) u64 {
+    var types u64 = 0
+    const size = lengthOf(data)
+    var at u64 = 0
+    while at + 3 < size {
+        const a = data.At(at) else {
+            break
+        }
+        const b = data.At(at + 1) else {
+            break
+        }
+        const c = data.At(at + 2) else {
+            break
+        }
+        if a == 0 && b == 0 && c == 1 {
+            const head = data.At(at + 3) else {
+                break
+            }
+            types = types | (1 << (head & 31))
+            at += 3
+            continue
+        }
+        at += 1
+    }
+    types
+}
+
+fn has(types u64, wanted u64) bool {
+    (types & (1 << wanted)) != 0
+}
+
+fn node() Option<String> {
+    const configured = env.Get("VAAPI_NODE") else {
+        return .None
+    }
+    match configured {
+        Some(path): {
+            match fs.Exists(path) {
+                Ok(found): {
+                    if found return .Some(path)
+                }
+                Err(error): {}
+            }
+            .None
+        }
+        None: .None
+    }
+}
+
+fn saveStream(data bytes.Bytes) void {
+    const target = env.Get("VAAPI_STREAM") else {
+        return
+    }
+    const path = match target {
+        Some(found): found
+        None: {
+            return
+        }
+    }
+    const descriptor = linux.OpenFile(path, 577, 420) else {
+        panic("cannot write " + path)
+    }
+    // A stream that cannot be written is only left for the decoder to miss.
+    discard linux.WriteAll(descriptor, data)
+    linux.CloseDescriptor(descriptor)
+}
+
+test "a GPU codes moving pictures as H.264 an independent decoder reads" {
+    const path = match node() {
+        Some(found): found
+        None: {
+            return
+        }
+    }
+    const width u64 = 642
+    const height u64 = 362
+    const bitrate u32 = 4000000
+    const asked = NewEncoder(path, width, height, bitrate, 30, 10)
+    const opened = asked else reason {
+        if reason == NoEncoder() return
+        panic(reason)
+    }
+    var encoder = opened
+    expect(encoder.Format() == H264())
+    const made = bytes.NewBuilder(1048576) else {
+        panic("out of memory")
+    }
+    var stream = made
+    var frame u64 = 0
+    while frame < 25 {
+        const shown = picture(width, height, frame * 7)
+        const coded = encoder.Encode(shown, width * 4) else reason {
+            panic(reason)
+        }
+        const types = unitTypes(coded)
+        expect(types != 0)
+        if frame % 10 == 0 {
+            expect(has(types, 7) && has(types, 8) && has(types, 5))
+        } else {
+            expect(has(types, 1) && !has(types, 5))
+        }
+        var at u64 = 0
+        while at < lengthOf(coded) {
+            const value = coded.At(at) else {
+                break
+            }
+            // The builder grows as needed.
+            discard stream.WriteByte(value)
+            at += 1
+        }
+        frame += 1
+    }
+    encoder.Close()
+    const whole = stream.Finish() else {
+        panic("out of memory")
+    }
+    saveStream(whole)
+}
+
+test "an empty picture size is refused" {
+    match NewEncoder("/dev/null", 0, 10, 1000000, 30, 30) {
+        Ok(found): panic("opened")
+        Err(reason): expect(reason == TooLarge())
+    }
+}

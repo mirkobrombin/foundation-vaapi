@@ -1,0 +1,228 @@
+package vaapi
+
+import std.bytes
+
+extern c fn vaDisplayDRM(descriptor i32) *void as vaGetDisplayDRM
+extern c fn vaStart(display *void, major *i32, minor *i32) i32 as vaInitialize
+extern c fn vaStop(display *void) i32 as vaTerminate
+extern c fn vaEntrypointLimit(display *void) i32 as vaMaxNumEntrypoints
+extern c fn vaEntrypoints(
+    display *void,
+    profile i32,
+    list *i32,
+    count *i32
+) i32 as vaQueryConfigEntrypoints
+extern c fn vaAttributes(
+    display *void,
+    profile i32,
+    entrypoint i32,
+    list *u32,
+    count i32
+) i32 as vaGetConfigAttributes
+extern c fn vaConfig(
+    display *void,
+    profile i32,
+    entrypoint i32,
+    list *u32,
+    count i32,
+    config *u32
+) i32 as vaCreateConfig
+extern c fn vaDropConfig(display *void, config u32) i32 as vaDestroyConfig
+extern c fn vaSurfaces(
+    display *void,
+    format u32,
+    width u32,
+    height u32,
+    surfaces *u32,
+    count u32,
+    attributes *void,
+    attributeCount u32
+) i32 as vaCreateSurfaces
+extern c fn vaDropSurfaces(
+    display *void,
+    surfaces *u32,
+    count i32
+) i32 as vaDestroySurfaces
+extern c fn vaContext(
+    display *void,
+    config u32,
+    width i32,
+    height i32,
+    flags i32,
+    targets *u32,
+    count i32,
+    context *u32
+) i32 as vaCreateContext
+extern c fn vaDropContext(display *void, context u32) i32 as vaDestroyContext
+extern c fn vaBuffer(
+    display *void,
+    context u32,
+    kind i32,
+    size u32,
+    count u32,
+    data *void,
+    buffer *u32
+) i32 as vaCreateBuffer
+extern c fn vaDropBuffer(display *void, buffer u32) i32 as vaDestroyBuffer
+extern c fn vaMap(display *void, buffer u32, mapped **void) i32 as vaMapBuffer
+extern c fn vaUnmap(display *void, buffer u32) i32 as vaUnmapBuffer
+extern c fn vaBegin(
+    display *void,
+    context u32,
+    target u32
+) i32 as vaBeginPicture
+extern c fn vaRender(
+    display *void,
+    context u32,
+    buffers *u32,
+    count i32
+) i32 as vaRenderPicture
+extern c fn vaEnd(display *void, context u32) i32 as vaEndPicture
+extern c fn vaSync(display *void, surface u32) i32 as vaSyncSurface
+extern c fn vaDerive(
+    display *void,
+    surface u32,
+    image *void
+) i32 as vaDeriveImage
+extern c fn vaDropImage(display *void, image u32) i32 as vaDestroyImage
+extern c fn vaReason(status i32) *const u8 as vaErrorStr
+
+extern c fn zeroedMemory(count usize, size usize) *void as calloc
+extern c fn releaseMemory(memory *void) void as free
+
+// A zeroed block of C memory, freed when it is dropped.
+struct block {
+    address *u8
+    size u64
+
+    // Returns the start of the block.
+    // SAFETY: the address is valid for `size` bytes until the block drops.
+    fn Address(self) *void {
+        // SAFETY: a cast between raw pointers to the same allocation.
+        unsafe {
+            return pointerCast<*void>(self.address)
+        }
+    }
+
+    fn Put8(&self, at u64, value u8) void {
+        if at + 1 > self.size {
+            panic("write outside the block")
+        }
+        // SAFETY: `at` is checked against the size of the allocation.
+        unsafe {
+            *(self.address + usize.From(at)) = value
+        }
+    }
+
+    fn Put16(&self, at u64, value u16) void {
+        self.Put32Bytes(at, u32.From(value), 2)
+    }
+
+    fn Put32(&self, at u64, value u32) void {
+        self.Put32Bytes(at, value, 4)
+    }
+
+    fn Put32Bytes(&self, at u64, value u32, count u64) void {
+        var index u64 = 0
+        var shift u32 = 0
+        while index < count {
+            const part = u8.From((value >> shift) & 255) else {
+                panic("byte out of range")
+            }
+            self.Put8(at + index, part)
+            index += 1
+            shift += 8
+        }
+    }
+
+    fn PutSigned32(&self, at u64, value i32) void {
+        var wide = i64.From(value)
+        if wide < 0 {
+            wide += 4294967296
+        }
+        const bits = u32.From(wide) else {
+            panic("value out of range")
+        }
+        self.Put32(at, bits)
+    }
+
+    fn Get8(self, at u64) u8 {
+        if at + 1 > self.size {
+            panic("read outside the block")
+        }
+        // SAFETY: `at` is checked against the size of the allocation.
+        unsafe {
+            return *(self.address + usize.From(at))
+        }
+        0
+    }
+
+    fn Get32(self, at u64) u32 {
+        var value u32 = 0
+        var index u64 = 4
+        while index > 0 {
+            index -= 1
+            value = (value << 8) | u32.From(self.Get8(at + index))
+        }
+        value
+    }
+
+    fn drop(&self) void {
+        // SAFETY: `address` came from calloc and is freed once.
+        unsafe {
+            releaseMemory(pointerCast<*void>(self.address))
+        }
+    }
+}
+
+fn newBlock(size u64) own block {
+    const wanted u64 = if size == 0 { 1 } else { size }
+    // SAFETY: null from calloc is refused before use.
+    unsafe {
+        const memory = pointerCast<*u8>(zeroedMemory(usize.From(wanted), 1))
+        if isNull(memory) {
+            panic("out of memory")
+        }
+        return own block { address = memory size = wanted }
+    }
+    panic("out of memory")
+}
+
+// Copies `count` bytes of C memory into Foundation bytes.
+fn copiedFrom(source *const u8, count u64) own bytes.Bytes {
+    const opened = bytes.NewBuilder(count + 1) else {
+        return bytes.FromText("")
+    }
+    var builder = opened
+    var at u64 = 0
+    // SAFETY: the caller hands `count` readable bytes at `source`.
+    unsafe {
+        while at < count {
+            // The builder was made for `count` bytes.
+            discard builder.WriteByte(u64.From(*(source + usize.From(at))))
+            at += 1
+        }
+    }
+    const finished = builder.Finish() else {
+        return bytes.FromText("")
+    }
+    finished
+}
+
+fn reasonOf(status i32) String {
+    // SAFETY: vaErrorStr returns a static NUL-terminated string.
+    unsafe {
+        const text = vaReason(status)
+        if isNull(text) return "VA error"
+        var length u64 = 0
+        while *(text + usize.From(length)) != 0 {
+            length += 1
+        }
+        const copied = copiedFrom(text, length)
+        const words = copied.Text() else {
+            return "VA error"
+        }
+        return words
+    }
+    "VA error"
+}

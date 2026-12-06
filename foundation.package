@@ -1,0 +1,12 @@
+format foundation.package/v1
+name vaapi
+version 0.1.0
+sdk ^1.2.0
+fcs strict
+source src
+test_source tests
+native_library c
+native_name foundation_vaapi
+native_link va target linux
+native_link va-drm target linux
+dependency linux ^0.2.5 registry foundation

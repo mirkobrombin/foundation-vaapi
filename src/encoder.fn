@@ -1,0 +1,993 @@
+package vaapi
+
+import linux
+import std.bytes
+
+// Returns the fourcc of H.264, numbered as Video4Linux numbers it.
+fn H264() u64 {
+    875967048
+}
+
+// Returns the render node of the first GPU.
+fn DefaultNode() String {
+    "/dev/dri/renderD128"
+}
+
+// Returns why an encoder could not be opened when the GPU has no H.264
+// encoder.
+fn NoEncoder() String {
+    "the GPU has no H.264 encoder"
+}
+
+// Returns why a picture was refused for being larger than H.264 level 5.2.
+fn TooLarge() String {
+    "the picture is larger than H.264 allows"
+}
+
+fn profileMain() i32 {
+    6
+}
+
+fn entrySlice() i32 {
+    6
+}
+
+fn entrySliceLowPower() i32 {
+    8
+}
+
+fn attributeFormat() u32 {
+    0
+}
+
+fn attributeRate() u32 {
+    5
+}
+
+fn formatYUV420() u32 {
+    1
+}
+
+fn rateConstant() u32 {
+    2
+}
+
+fn rateFixedQuality() u32 {
+    16
+}
+
+fn bufferCoded() i32 {
+    21
+}
+
+fn bufferSequence() i32 {
+    22
+}
+
+fn bufferPicture() i32 {
+    23
+}
+
+fn bufferSlice() i32 {
+    24
+}
+
+fn bufferMisc() i32 {
+    27
+}
+
+fn bufferPipeline() i32 {
+    41
+}
+
+fn profileNone() i32 {
+    -1
+}
+
+fn entryProcess() i32 {
+    10
+}
+
+fn formatRGB32() u32 {
+    131072
+}
+
+fn fourccBGRX() u32 {
+    1481787202
+}
+
+fn colorBT709() u32 {
+    2
+}
+
+fn colorSRGB() u32 {
+    8
+}
+
+fn invalidID() u32 {
+    4294967295
+}
+
+fn pictureInvalid() u32 {
+    1
+}
+
+fn pictureShortTerm() u32 {
+    8
+}
+
+fn sliceP() u8 {
+    0
+}
+
+fn sliceI() u8 {
+    2
+}
+
+fn pictureSize() u64 {
+    36
+}
+
+// An H.264 encoder on a GPU through VA-API, taking pictures of one size in
+// 32-bit pixels, blue first, and giving back one Annex B access unit for
+// each: Main profile with CABAC, one reference frame, an IDR picture at the
+// start of every period, and a constant bit rate when the driver offers it.
+struct Encoder {
+    device own linux.File
+    display *void
+    config u32
+    context u32
+    input u32
+    reconstructed u32
+    reference u32
+    coded u32
+    width u64
+    height u64
+    period u64
+    frame u64
+    idr u32
+    bitrate u32
+    rate u32
+    constant bool
+    processConfig u32
+    processContext u32
+    pixels u32
+    ready bool
+
+    // Returns the fourcc of what `Encode` gives back.
+    fn Format(self) u64 {
+        H264()
+    }
+
+    // Asks for an IDR picture next, as when a new viewer joins.
+    fn Restart(&self) void {
+        self.frame = 0
+    }
+
+    // Codes one picture of `stride` bytes per row.
+    fn Encode(
+        &self,
+        pixels bytes.Bytes,
+        stride u64
+    ) Result<own bytes.Bytes, String> {
+        if !self.ready return .Err("the encoder is closed")
+        if self.frame >= self.period {
+            self.frame = 0
+        }
+        if self.frame == 0 {
+            self.idr += 1
+            if self.idr > 65535 {
+                self.idr = 0
+            }
+        }
+        match self.upload(pixels, stride) {
+            Ok: {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        var made = newIDs()
+        const rendered = self.submit(&made)
+        self.dropAll(&made)
+        match rendered {
+            Ok: {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        const coded = self.collect() else reason {
+            return .Err(reason)
+        }
+        var out = coded
+        if self.frame == 0 {
+            out = joined(joined(sequenceUnit(self.shape()), pictureUnit()), out)
+        }
+        const kept = self.reference
+        self.reference = self.reconstructed
+        self.reconstructed = kept
+        self.frame += 1
+        .Ok(out)
+    }
+
+    fn submit(&self, &made collectedIDs) Result<void, String> {
+        match self.parameters(&made) {
+            Ok: {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        self.render(&made)
+    }
+
+    fn parameters(&self, &made collectedIDs) Result<void, String> {
+        if self.frame == 0 {
+            const sequence = self.sequence()
+            const rate = self.rateControl()
+            const frames = self.frameRate()
+            match self.add(&made, bufferSequence(), $sequence) {
+                Ok: {}
+                Err(reason): {
+                    return .Err(reason)
+                }
+            }
+            match self.add(&made, bufferMisc(), $rate) {
+                Ok: {}
+                Err(reason): {
+                    return .Err(reason)
+                }
+            }
+            match self.add(&made, bufferMisc(), $frames) {
+                Ok: {}
+                Err(reason): {
+                    return .Err(reason)
+                }
+            }
+        }
+        const picture = self.picture()
+        const slice = self.slice()
+        match self.add(&made, bufferPicture(), $picture) {
+            Ok: {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        self.add(&made, bufferSlice(), $slice)
+    }
+
+    fn add(
+        &self,
+        &made collectedIDs,
+        kind i32,
+        $data own block
+    ) Result<void, String> {
+        const id = self.buffer(kind, $data) else reason {
+            return .Err(reason)
+        }
+        made.Add(id)
+        .Ok
+    }
+
+    fn render(&self, &made collectedIDs) Result<void, String> {
+        // SAFETY: the display, context and buffers are open.
+        unsafe {
+            const begun = vaBegin(self.display, self.context, self.input)
+            if begun != 0 return .Err("VA begin: " + reasonOf(begun))
+            const listed = pointerCast<*u32>(made.ids.Address())
+            const count = signed32(made.count)
+            const sent = vaRender(self.display, self.context, listed, count)
+            const ended = vaEnd(self.display, self.context)
+            if sent != 0 return .Err("VA render: " + reasonOf(sent))
+            if ended != 0 return .Err("VA end: " + reasonOf(ended))
+            const synced = vaSync(self.display, self.input)
+            if synced != 0 return .Err("VA sync: " + reasonOf(synced))
+        }
+        .Ok
+    }
+
+    fn upload(&self, pixels bytes.Bytes, stride u64) Result<void, String> {
+        if lengthOf(pixels) < stride * (self.height - 1) + self.width * 4 {
+            return .Err("the picture is smaller than its size")
+        }
+        var image = newBlock(120)
+        // SAFETY: the surface is open; the block is the size of VAImage.
+        unsafe {
+            const derived = vaDerive(self.display, self.pixels, image.Address())
+            if derived != 0 return .Err("VA image: " + reasonOf(derived))
+        }
+        const imageID = image.Get32(0)
+        const store = image.Get32(52)
+        const pitch = u64.From(image.Get32(68))
+        const at = u64.From(image.Get32(80))
+        const copied = self.copyRows(store, pixels, stride, pitch, at)
+        // SAFETY: the image was derived above and is destroyed once.
+        unsafe {
+            discard vaDropImage(self.display, imageID)
+        }
+        match copied {
+            Ok: {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        self.convert()
+    }
+
+    fn copyRows(
+        &self,
+        store u32,
+        pixels bytes.Bytes,
+        stride u64,
+        pitch u64,
+        at u64
+    ) Result<void, String> {
+        const row = self.width * 4
+        if pitch < row return .Err("the surface rows are too short")
+        // SAFETY: each copy stays inside `height` rows of `pitch` bytes.
+        unsafe {
+            var mapped = null<*void>()
+            const opened = vaMap(self.display, store, addressOf(mapped))
+            if opened != 0 return .Err("VA map: " + reasonOf(opened))
+            const base = pointerCast<*u8>(mapped) + usize.From(at)
+            var copied = true
+            const whole = pitch * (self.height - 1) + row
+            if pitch == stride {
+                match pixels.CopyToRaw(base, whole) {
+                    Ok: {}
+                    Err(_): {
+                        copied = false
+                    }
+                }
+            } else {
+                var y u64 = 0
+                while y < self.height && copied {
+                    const target = base + usize.From(y * pitch)
+                    match pixels.Slice(y * stride, y * stride + row) {
+                        Ok(line): {
+                            match line.CopyToRaw(target, row) {
+                                Ok: {}
+                                Err(_): {
+                                    copied = false
+                                }
+                            }
+                        }
+                        Err(_): {
+                            copied = false
+                        }
+                    }
+                    y += 1
+                }
+            }
+            discard vaUnmap(self.display, store)
+            if !copied return .Err("the picture does not fit the surface")
+        }
+        .Ok
+    }
+
+    fn convert(&self) Result<void, String> {
+        var steps = newBlock(224)
+        steps.Put32(0, self.pixels)
+        steps.Put32(16, colorSRGB())
+        steps.Put32(36, colorBT709())
+        steps.Put8(133, 2)
+        steps.Put8(141, 1)
+        steps.Put8(142, 1)
+        steps.Put8(143, 1)
+        steps.Put8(144, 1)
+        var made u32 = 0
+        // SAFETY: the block is the size of VAProcPipelineParameterBuffer.
+        unsafe {
+            const status = vaBuffer(
+                self.display,
+                self.processContext,
+                bufferPipeline(),
+                224,
+                1,
+                steps.Address(),
+                addressOf(made)
+            )
+            if status != 0 return .Err("VA pipeline: " + reasonOf(status))
+            const begun = vaBegin(self.display, self.processContext, self.input)
+            if begun != 0 {
+                discard vaDropBuffer(self.display, made)
+                return .Err("VA process: " + reasonOf(begun))
+            }
+            const listed = addressOf(made)
+            const sent = vaRender(self.display, self.processContext, listed, 1)
+            const ended = vaEnd(self.display, self.processContext)
+            const synced = vaSync(self.display, self.input)
+            discard vaDropBuffer(self.display, made)
+            if sent != 0 return .Err("VA process: " + reasonOf(sent))
+            if ended != 0 return .Err("VA process: " + reasonOf(ended))
+            if synced != 0 return .Err("VA process: " + reasonOf(synced))
+        }
+        .Ok
+    }
+
+    fn buffer(&self, kind i32, $data own block) Result<u32, String> {
+        var made u32 = 0
+        // SAFETY: vaCreateBuffer copies `data.size` bytes from the block.
+        unsafe {
+            const size = u32.From(data.size) else {
+                return .Err("parameters too large")
+            }
+            const status = vaBuffer(
+                self.display,
+                self.context,
+                kind,
+                size,
+                1,
+                data.Address(),
+                addressOf(made)
+            )
+            if status != 0 return .Err("VA buffer: " + reasonOf(status))
+        }
+        .Ok(made)
+    }
+
+    fn dropAll(&self, &made collectedIDs) void {
+        var index u64 = 0
+        while index < made.count {
+            // SAFETY: each ID came from vaCreateBuffer on this display.
+            unsafe {
+                discard vaDropBuffer(self.display, made.At(index))
+            }
+            index += 1
+        }
+        made.count = 0
+    }
+
+    fn shape(self) sequenceShape {
+        var level u64 = 41
+        if self.widthBlocks() * self.heightBlocks() > 8192 {
+            level = 51
+        }
+        sequenceShape {
+            level = level
+            widthBlocks = self.widthBlocks()
+            heightBlocks = self.heightBlocks()
+            cropRight = (self.widthBlocks() * 16 - self.width) / 2
+            cropBottom = (self.heightBlocks() * 16 - self.height) / 2
+            rate = u64.From(self.rate)
+        }
+    }
+
+    fn widthBlocks(self) u64 {
+        (self.width + 15) / 16
+    }
+
+    fn heightBlocks(self) u64 {
+        (self.height + 15) / 16
+    }
+
+    fn sequence(self) own block {
+        var data = newBlock(1132)
+        const blocks = self.widthBlocks() * self.heightBlocks()
+        var level u8 = 41
+        if blocks > 8192 {
+            level = 51
+        }
+        data.Put8(1, level)
+        data.Put32(4, low32(self.period))
+        data.Put32(8, low32(self.period))
+        data.Put32(12, 1)
+        data.Put32(16, self.bitrate)
+        data.Put32(20, 1)
+        data.Put16(24, low16(self.widthBlocks()))
+        data.Put16(26, low16(self.heightBlocks()))
+        const chroma u32 = 1
+        const frameOnly u32 = 1 << 2
+        const direct u32 = 1 << 5
+        const frameBits u32 = 4 << 6
+        const orderType u32 = 2 << 10
+        const orderBits u32 = 4 << 12
+        const layout = chroma | frameOnly | direct
+        const fields = layout | frameBits | orderType | orderBits
+        data.Put32(28, fields)
+        const right = self.widthBlocks() * 16 - self.width
+        const bottom = self.heightBlocks() * 16 - self.height
+        if right > 0 || bottom > 0 {
+            data.Put8(1068, 1)
+            data.Put32(1076, low32(right / 2))
+            data.Put32(1084, low32(bottom / 2))
+        }
+        data
+    }
+
+    fn picture(self) own block {
+        var data = newBlock(648)
+        const frameNumber = self.frame % 256
+        const current = self.frame * 2
+        putPicture(&data, 0, self.reconstructed, frameNumber, 0, current)
+        clearPictures(&data, 36, 16)
+        if self.frame > 0 {
+            self.putReference(&data, 36)
+        }
+        data.Put32(612, self.coded)
+        data.Put16(620, low16(frameNumber))
+        data.Put8(622, 26)
+        var fields u32 = (1 << 1) | (1 << 3) | (1 << 9)
+        if self.frame == 0 {
+            fields = fields | 1
+        }
+        data.Put32(628, fields)
+        data
+    }
+
+    fn slice(self) own block {
+        var data = newBlock(3140)
+        const blocks = self.widthBlocks() * self.heightBlocks()
+        data.Put32(4, low32(blocks))
+        data.Put32(8, invalidID())
+        if self.frame == 0 {
+            data.Put8(12, sliceI())
+        } else {
+            data.Put8(12, sliceP())
+        }
+        data.Put16(14, low16(u64.From(self.idr)))
+        clearPictures(&data, 36, 32)
+        clearPictures(&data, 1188, 32)
+        if self.frame > 0 {
+            self.putReference(&data, 36)
+        }
+        data
+    }
+
+    fn putReference(self, &data block, at u64) void {
+        const previous = self.frame - 1
+        const index = previous % 256
+        const order = previous * 2
+        putPicture(&data, at, self.reference, index, pictureShortTerm(), order)
+    }
+
+    fn rateControl(self) own block {
+        var data = newBlock(64)
+        data.Put32(0, 1)
+        data.Put32(4, self.bitrate)
+        data.Put32(8, 100)
+        data.Put32(12, 1000)
+        data
+    }
+
+    fn frameRate(self) own block {
+        var data = newBlock(28)
+        data.Put32(0, 0)
+        data.Put32(4, self.rate)
+        data
+    }
+
+    fn collect(&self) Result<own bytes.Bytes, String> {
+        // SAFETY: each segment is read within its size, then unmapped.
+        unsafe {
+            var mapped = null<*void>()
+            const opened = vaMap(self.display, self.coded, addressOf(mapped))
+            if opened != 0 return .Err("VA map: " + reasonOf(opened))
+            const made = bytes.NewBuilder(65536) else {
+                discard vaUnmap(self.display, self.coded)
+                return .Err("out of memory")
+            }
+            var out = made
+            var segment = pointerCast<*u8>(mapped)
+            while !isNull(segment) {
+                const header = pointerCast<*u32>(segment)
+                const size = u64.From(*header)
+                const dataAddress = *(pointerCast<*usize>(segment + 16))
+                const nextAddress = *(pointerCast<*usize>(segment + 24))
+                const data = pointerFromAddress<*const u8>(dataAddress)
+                var at u64 = 0
+                while at < size {
+                    const value = u64.From(*(data + usize.From(at)))
+                    // The builder grows as needed.
+                    discard out.WriteByte(value)
+                    at += 1
+                }
+                segment = pointerFromAddress<*u8>(nextAddress)
+            }
+            discard vaUnmap(self.display, self.coded)
+            const finished = out.Finish() else {
+                return .Err("out of memory")
+            }
+            return .Ok(finished)
+        }
+        .Err("VA map failed")
+    }
+
+    // Closes the encoder and the GPU it opened.
+    fn Close(&self) void {
+        if !self.ready return
+        self.ready = false
+        // SAFETY: every ID was made on this display, which is closed last.
+        unsafe {
+            discard vaDropBuffer(self.display, self.coded)
+            discard vaDropContext(self.display, self.context)
+            discard vaDropContext(self.display, self.processContext)
+            discard vaDropSurfaces(self.display, addressOf(self.pixels), 1)
+            discard vaDropConfig(self.display, self.processConfig)
+            var surfaces = newBlock(12)
+            surfaces.Put32(0, self.input)
+            surfaces.Put32(4, self.reconstructed)
+            surfaces.Put32(8, self.reference)
+            const listed = pointerCast<*u32>(surfaces.Address())
+            discard vaDropSurfaces(self.display, listed, 3)
+            discard vaDropConfig(self.display, self.config)
+            discard vaStop(self.display)
+        }
+    }
+}
+
+// The IDs of the parameter buffers of one picture.
+struct collectedIDs {
+    ids own block
+    count u64
+
+    fn Add(&self, id u32) void {
+        self.ids.Put32(self.count * 4, id)
+        self.count += 1
+    }
+
+    fn At(self, index u64) u32 {
+        self.ids.Get32(index * 4)
+    }
+}
+
+fn newIDs() own collectedIDs {
+    own collectedIDs { ids = newBlock(24) count = 0 }
+}
+
+fn putPicture(
+    &data block,
+    at u64,
+    id u32,
+    index u64,
+    flags u32,
+    order u64
+) void {
+    data.Put32(at, id)
+    data.Put32(at + 4, low32(index))
+    data.Put32(at + 8, flags)
+    data.Put32(at + 12, low32(order))
+    data.Put32(at + 16, low32(order))
+}
+
+fn clearPictures(&data block, at u64, count u64) void {
+    var index u64 = 0
+    while index < count {
+        const place = at + index * pictureSize()
+        putPicture(&data, place, invalidID(), 0, pictureInvalid(), 0)
+        index += 1
+    }
+}
+
+fn lengthOf(data bytes.Bytes) u64 {
+    const size = data.Len() else {
+        return 0
+    }
+    size
+}
+
+// Opens an H.264 encoder on the GPU behind a render node, for pictures of
+// `width` by `height` pixels, at `bitrate` bits per second and `rate`
+// frames per second, with an IDR picture every `period` frames.
+fn NewEncoder(
+    node String,
+    width u64,
+    height u64,
+    bitrate u32,
+    rate u32,
+    period u64
+) Result<own Encoder, String> {
+    if width == 0 || height == 0 return .Err(TooLarge())
+    if width > 8192 || height > 8192 return .Err(TooLarge())
+    const blocks = ((width + 15) / 16) * ((height + 15) / 16)
+    if blocks > 36864 return .Err(TooLarge())
+    const opened = linux.Open(node, .ReadWrite) else error {
+        return .Err("open " + node + ": " + linux.Describe(error))
+    }
+    var device = opened
+    var encoder = own Encoder {
+        device = device
+        display = noDisplay()
+        config = invalidID()
+        context = invalidID()
+        input = invalidID()
+        reconstructed = invalidID()
+        reference = invalidID()
+        coded = invalidID()
+        width = width
+        height = height
+        period = clampedPeriod(period)
+        frame = 0
+        idr = 0
+        bitrate = bitrate
+        rate = rate
+        constant = false
+        processConfig = invalidID()
+        processContext = invalidID()
+        pixels = invalidID()
+        ready = false
+    }
+    match encoder.start() {
+        Ok: .Ok(encoder)
+        Err(reason): {
+            encoder.Close()
+            .Err(reason)
+        }
+    }
+}
+
+fn clampedPeriod(period u64) u64 {
+    if period == 0 return 1
+    if period > 256 return 256
+    period
+}
+
+methods Encoder {
+    fn start(&self) Result<void, String> {
+        // SAFETY: the descriptor stays open for as long as the encoder.
+        unsafe {
+            self.display = vaDisplayDRM(self.device.Descriptor())
+            if isNull(self.display) return .Err(NoEncoder())
+            var major i32 = 0
+            var minor i32 = 0
+            const majorAt = addressOf(major)
+            const started = vaStart(self.display, majorAt, addressOf(minor))
+            if started != 0 return .Err("VA start: " + reasonOf(started))
+        }
+        self.ready = true
+        const entry = self.entrypoint() else reason {
+            return .Err(reason)
+        }
+        match self.configure(entry) {
+            Ok: {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        match self.surfaces() {
+            Ok: {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        self.processing()
+    }
+
+    fn configure(&self, entry i32) Result<void, String> {
+        var attributes = newBlock(16)
+        attributes.Put32(0, attributeFormat())
+        attributes.Put32(8, attributeRate())
+        // SAFETY: the block holds the two attributes libva reads and writes.
+        unsafe {
+            const listed = pointerCast<*u32>(attributes.Address())
+            const main = profileMain()
+            const asked = vaAttributes(self.display, main, entry, listed, 2)
+            if asked != 0 return .Err("VA attributes: " + reasonOf(asked))
+            const formats = attributes.Get32(4)
+            if (formats & formatYUV420()) == 0 return .Err(NoEncoder())
+            const rates = attributes.Get32(12)
+            self.constant = (rates & rateConstant()) != 0
+            attributes.Put32(4, formatYUV420())
+            if self.constant {
+                attributes.Put32(12, rateConstant())
+            } else {
+                attributes.Put32(12, rateFixedQuality())
+            }
+            const configured = vaConfig(
+                self.display,
+                main,
+                entry,
+                listed,
+                2,
+                addressOf(self.config)
+            )
+            if configured != 0 {
+                return .Err("VA config: " + reasonOf(configured))
+            }
+        }
+        .Ok
+    }
+
+    fn surfaces(&self) Result<void, String> {
+        const w = u32.From(self.width) else {
+            return .Err(TooLarge())
+        }
+        const h = u32.From(self.height) else {
+            return .Err(TooLarge())
+        }
+        const wi = i32.From(self.width) else {
+            return .Err(TooLarge())
+        }
+        const hi = i32.From(self.height) else {
+            return .Err(TooLarge())
+        }
+        const size = self.width * self.height * 3 / 2 + 65536
+        const codedSize = u32.From(size) else {
+            return .Err(TooLarge())
+        }
+        var surfaces = newBlock(12)
+        // SAFETY: the block holds the three surface IDs libva writes.
+        unsafe {
+            const listed = pointerCast<*u32>(surfaces.Address())
+            const yuv = formatYUV420()
+            const nothing = null<*void>()
+            const display = self.display
+            const made = vaSurfaces(display, yuv, w, h, listed, 3, nothing, 0)
+            if made != 0 return .Err("VA surfaces: " + reasonOf(made))
+            self.input = surfaces.Get32(0)
+            self.reconstructed = surfaces.Get32(4)
+            self.reference = surfaces.Get32(8)
+            const contexted = vaContext(
+                self.display,
+                self.config,
+                wi,
+                hi,
+                1,
+                listed,
+                3,
+                addressOf(self.context)
+            )
+            if contexted != 0 {
+                return .Err("VA context: " + reasonOf(contexted))
+            }
+            const buffered = vaBuffer(
+                self.display,
+                self.context,
+                bufferCoded(),
+                codedSize,
+                1,
+                nothing,
+                addressOf(self.coded)
+            )
+            if buffered != 0 {
+                return .Err("VA coded buffer: " + reasonOf(buffered))
+            }
+        }
+        .Ok
+    }
+
+    fn processing(&self) Result<void, String> {
+        const w = low32(self.width)
+        const h = low32(self.height)
+        const wi = signed32(self.width)
+        const hi = signed32(self.height)
+        var wanted = newBlock(24)
+        wanted.Put32(0, 1)
+        wanted.Put32(4, 2)
+        wanted.Put32(8, 1)
+        wanted.Put32(16, fourccBGRX())
+        // SAFETY: the attribute block is the size of one VASurfaceAttrib.
+        unsafe {
+            const processing = vaConfig(
+                self.display,
+                profileNone(),
+                entryProcess(),
+                pointerCast<*u32>(wanted.Address()),
+                0,
+                addressOf(self.processConfig)
+            )
+            if processing != 0 {
+                return .Err("VA processing: " + reasonOf(processing))
+            }
+            const pixelsMade = vaSurfaces(
+                self.display,
+                formatRGB32(),
+                w,
+                h,
+                addressOf(self.pixels),
+                1,
+                wanted.Address(),
+                1
+            )
+            if pixelsMade != 0 {
+                return .Err("VA pixel surface: " + reasonOf(pixelsMade))
+            }
+            const processed = vaContext(
+                self.display,
+                self.processConfig,
+                wi,
+                hi,
+                1,
+                addressOf(self.input),
+                1,
+                addressOf(self.processContext)
+            )
+            if processed != 0 {
+                return .Err("VA processing: " + reasonOf(processed))
+            }
+        }
+        .Ok
+    }
+
+    fn entrypoint(&self) Result<i32, String> {
+        // SAFETY: the list is sized by vaMaxNumEntrypoints.
+        unsafe {
+            const limit = vaEntrypointLimit(self.display)
+            if limit <= 0 return .Err(NoEncoder())
+            const room = u64.From(limit) else {
+                return .Err(NoEncoder())
+            }
+            var list = newBlock(room * 4)
+            var count i32 = 0
+            const asked = vaEntrypoints(
+                self.display,
+                profileMain(),
+                pointerCast<*i32>(list.Address()),
+                addressOf(count)
+            )
+            if asked != 0 return .Err(NoEncoder())
+            var found i32 = 0
+            var index u64 = 0
+            const total = u64.From(count) else {
+                return .Err(NoEncoder())
+            }
+            while index < total {
+                const entry = i32.From(list.Get32(index * 4)) else {
+                    return .Err(NoEncoder())
+                }
+                if entry == entrySlice() {
+                    return .Ok(entry)
+                }
+                if entry == entrySliceLowPower() {
+                    found = entry
+                }
+                index += 1
+            }
+            if found != 0 return .Ok(found)
+        }
+        .Err(NoEncoder())
+    }
+}
+
+fn low32(value u64) u32 {
+    const narrowed = u32.From(value) else {
+        panic("value does not fit 32 bits")
+    }
+    narrowed
+}
+
+fn low16(value u64) u16 {
+    const narrowed = u16.From(value) else {
+        panic("value does not fit 16 bits")
+    }
+    narrowed
+}
+
+fn signed32(value u64) i32 {
+    const narrowed = i32.From(value) else {
+        panic("value does not fit 32 bits")
+    }
+    narrowed
+}
+
+fn noDisplay() *void {
+    // SAFETY: a null display is what an encoder holds until libva opens one.
+    unsafe {
+        return null<*void>()
+    }
+    panic("unreachable")
+}
+
+fn joined(first bytes.Bytes, second bytes.Bytes) own bytes.Bytes {
+    const size = lengthOf(first) + lengthOf(second) + 1
+    const made = bytes.NewBuilder(size) else {
+        panic("out of memory")
+    }
+    var out = made
+    appendAll(&out, first)
+    appendAll(&out, second)
+    const finished = out.Finish() else {
+        panic("out of memory")
+    }
+    finished
+}
+
+fn appendAll(&out bytes.Builder, data bytes.Bytes) void {
+    var at u64 = 0
+    while at < lengthOf(data) {
+        const value = data.At(at) else {
+            break
+        }
+        // The builder was made for both parts.
+        discard out.WriteByte(value)
+        at += 1
+    }
+}

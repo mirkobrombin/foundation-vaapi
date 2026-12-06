@@ -1,0 +1,212 @@
+package vaapi
+
+import std.bytes
+
+// Writes the bits of one NAL unit, most significant first.
+struct bitWriter {
+    out own bytes.Builder
+    current u64
+    filled u64
+
+    fn Bits(&self, value u64, count u64) void {
+        var left = count
+        while left > 0 {
+            left -= 1
+            self.current = (self.current << 1) | ((value >> left) & 1)
+            self.filled += 1
+            if self.filled == 8 {
+                // The builder grows as needed.
+                discard self.out.WriteByte(self.current)
+                self.current = 0
+                self.filled = 0
+            }
+        }
+    }
+
+    fn Flag(&self, set bool) void {
+        if set {
+            self.Bits(1, 1)
+            return
+        }
+        self.Bits(0, 1)
+    }
+
+    fn Unsigned(&self, value u64) void {
+        const coded = value + 1
+        var width u64 = 0
+        var probe = coded
+        while probe > 1 {
+            probe = probe >> 1
+            width += 1
+        }
+        self.Bits(0, width)
+        self.Bits(coded, width + 1)
+    }
+
+    fn Signed(&self, value i64) void {
+        if value > 0 {
+            const positive = u64.From(value) else {
+                panic("value out of range")
+            }
+            self.Unsigned(positive * 2 - 1)
+            return
+        }
+        const zero i64 = 0
+        const negative = u64.From(zero - value) else {
+            panic("value out of range")
+        }
+        self.Unsigned(negative * 2)
+    }
+
+    fn Trailing(&self) void {
+        self.Bits(1, 1)
+        while self.filled != 0 {
+            self.Bits(0, 1)
+        }
+    }
+}
+
+fn newBitWriter() own bitWriter {
+    const made = bytes.NewBuilder(64) else {
+        panic("out of memory")
+    }
+    own bitWriter { out = made current = 0 filled = 0 }
+}
+
+// Wraps the payload of a NAL unit in a start code, inserting the
+// emulation prevention bytes H.264 requires.
+fn wrapped(header u64, $writer own bitWriter) own bytes.Bytes {
+    var bits = writer
+    bits.Trailing()
+    const payload = bits.out.Finish() else {
+        panic("out of memory")
+    }
+    const made = bytes.NewBuilder(lengthOf(payload) * 2 + 8) else {
+        panic("out of memory")
+    }
+    var out = made
+    // The builder was made for the start code, the header and twice the
+    // payload.
+    discard out.WriteByte(0)
+    // See above.
+    discard out.WriteByte(0)
+    // See above.
+    discard out.WriteByte(0)
+    // See above.
+    discard out.WriteByte(1)
+    // See above.
+    discard out.WriteByte(header)
+    var zeros u64 = 0
+    var at u64 = 0
+    while at < lengthOf(payload) {
+        const value = payload.At(at) else {
+            break
+        }
+        if zeros >= 2 && value <= 3 {
+            // See above.
+            discard out.WriteByte(3)
+            zeros = 0
+        }
+        // See above.
+        discard out.WriteByte(value)
+        if value == 0 {
+            zeros += 1
+        } else {
+            zeros = 0
+        }
+        at += 1
+    }
+    const finished = out.Finish() else {
+        panic("out of memory")
+    }
+    finished
+}
+
+// The values a sequence parameter set carries; they match the parameter
+// buffers the encoder hands the driver.
+struct sequenceShape {
+    level u64
+    widthBlocks u64
+    heightBlocks u64
+    cropRight u64
+    cropBottom u64
+    rate u64
+}
+
+// Writes the sequence parameter set of a Main profile stream with
+// one reference frame, frame numbers of 8 bits, picture order type 2,
+// BT.709 colours in the reduced range, and timing that tells a decoder to
+// show every picture as soon as it is decoded.
+fn sequenceUnit(shape sequenceShape) own bytes.Bytes {
+    var bits = newBitWriter()
+    bits.Bits(77, 8)
+    bits.Bits(64, 8)
+    bits.Bits(shape.level, 8)
+    bits.Unsigned(0)
+    bits.Unsigned(4)
+    bits.Unsigned(2)
+    bits.Unsigned(1)
+    bits.Flag(false)
+    bits.Unsigned(shape.widthBlocks - 1)
+    bits.Unsigned(shape.heightBlocks - 1)
+    bits.Flag(true)
+    bits.Flag(true)
+    const cropped = shape.cropRight > 0 || shape.cropBottom > 0
+    bits.Flag(cropped)
+    if cropped {
+        bits.Unsigned(0)
+        bits.Unsigned(shape.cropRight)
+        bits.Unsigned(0)
+        bits.Unsigned(shape.cropBottom)
+    }
+    bits.Flag(true)
+    bits.Flag(false)
+    bits.Flag(false)
+    bits.Flag(true)
+    bits.Bits(5, 3)
+    bits.Flag(false)
+    bits.Flag(true)
+    bits.Bits(1, 8)
+    bits.Bits(1, 8)
+    bits.Bits(1, 8)
+    bits.Flag(false)
+    bits.Flag(true)
+    bits.Bits(1, 32)
+    bits.Bits(shape.rate * 2, 32)
+    bits.Flag(false)
+    bits.Flag(false)
+    bits.Flag(false)
+    bits.Flag(false)
+    bits.Flag(true)
+    bits.Flag(true)
+    bits.Unsigned(0)
+    bits.Unsigned(0)
+    bits.Unsigned(16)
+    bits.Unsigned(16)
+    bits.Unsigned(0)
+    bits.Unsigned(1)
+    wrapped(103, $bits)
+}
+
+// Writes the picture parameter set that goes with `sequenceUnit`: CABAC,
+// one default reference, an initial quantizer of 26 and the deblocking
+// controls in every slice header, which the driver always writes.
+fn pictureUnit() own bytes.Bytes {
+    var bits = newBitWriter()
+    bits.Unsigned(0)
+    bits.Unsigned(0)
+    bits.Flag(true)
+    bits.Flag(false)
+    bits.Unsigned(0)
+    bits.Unsigned(0)
+    bits.Unsigned(0)
+    bits.Flag(false)
+    bits.Bits(0, 2)
+    bits.Signed(0)
+    bits.Signed(0)
+    bits.Signed(0)
+    bits.Flag(true)
+    bits.Flag(false)
+    bits.Flag(false)
+    wrapped(104, $bits)
+}
