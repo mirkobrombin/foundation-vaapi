@@ -1,5 +1,5 @@
 format foundation.lock/v1
-root vaapi 0.1.1
+root vaapi 0.2.0
 target linux
 native c foundation_vaapi - sha256:208239c96c46765898f96aa1a45c2469eeb287bdc05960646b1d790d077da9c9
 package linux 0.2.6 sha256:253d6d3333198647c05e1af95f9bfde3c21319e73bccc1b50ea095aaf7f58574 registry foundation
